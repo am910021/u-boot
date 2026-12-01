@@ -377,6 +377,7 @@ static struct pci_device_id supported[] = {
 	{ PCI_DEVICE(PCI_VENDOR_ID_REALTEK, 0x8126) },
 	{ PCI_DEVICE(PCI_VENDOR_ID_REALTEK, 0x8127) },
 	{ PCI_DEVICE(PCI_VENDOR_ID_REALTEK, 0x8161) },
+	{ PCI_DEVICE(PCI_VENDOR_ID_REALTEK, 0x8162) },
 	{ PCI_DEVICE(PCI_VENDOR_ID_REALTEK, 0x8167) },
 	{ PCI_DEVICE(PCI_VENDOR_ID_REALTEK, 0x8168) },
 	{ PCI_DEVICE(PCI_VENDOR_ID_REALTEK, 0x8169) },
@@ -422,8 +423,9 @@ int mdio_read(int RegAddr)
 /* RTL8125/8126/8127 share the same register layout and quirks */
 static bool rtl_is_8125(struct pci_child_plat *pplat)
 {
+	/* The G98 RTL8125B also reports PCI device ID 0x8162. */
 	return pplat->device == 0x8125 || pplat->device == 0x8126 ||
-	       pplat->device == 0x8127;
+	       pplat->device == 0x8127 || pplat->device == 0x8162;
 }
 
 static void rtl_mac_ocp_write(u16 reg_addr, u16 value)
@@ -723,7 +725,19 @@ int rtl8169_eth_send(struct udevice *dev, void *packet, int length)
 	return rtl_send_common(dev, priv->iobase, packet, length);
 }
 
-static void rtl8169_set_rx_mode(void)
+static u32 rtl8169_rx_config_for_device(struct udevice *dev)
+{
+	struct pci_child_plat *pplat = dev_get_parent_plat(dev);
+
+	/* Use the RTL8125B fetch setting with legacy 16-byte RX descriptors. */
+	if (pplat->device == 0x8162)
+		return 0x40000c00;
+
+	return rtl8169_rx_config |
+	       (RTL_R32(RxConfig) & rtl_chip_info[tpc->chipset].RxConfigMask);
+}
+
+static void rtl8169_set_rx_mode(struct udevice *dev)
 {
 	u32 mc_filter[2];	/* Multicast hash filter */
 	int rx_mode;
@@ -738,8 +752,7 @@ static void rtl8169_set_rx_mode(void)
 	rx_mode = AcceptBroadcast | AcceptMulticast | AcceptMyPhys;
 	mc_filter[1] = mc_filter[0] = 0xffffffff;
 
-	tmp = rtl8169_rx_config | rx_mode | (RTL_R32(RxConfig) &
-				   rtl_chip_info[tpc->chipset].RxConfigMask);
+	tmp = rtl8169_rx_config_for_device(dev) | rx_mode;
 
 	RTL_W32(RxConfig, tmp);
 	RTL_W32(MAR0 + 0, mc_filter[0]);
@@ -748,6 +761,7 @@ static void rtl8169_set_rx_mode(void)
 
 static void rtl8169_hw_start(struct udevice *dev)
 {
+	struct pci_child_plat *pplat = dev_get_parent_plat(dev);
 	u8 version = rtl_chip_info[tpc->chipset].version;
 	u16 tx_desc_mode;
 	u32 i;
@@ -806,14 +820,19 @@ static void rtl8169_hw_start(struct udevice *dev)
 	if (tpc->chipset <= 5)
 		RTL_W8(ChipCmd, CmdTxEnb | CmdRxEnb);
 
+	/* Use the legacy TX descriptors prepared by rtl_send_common(). */
+	if (rtl_is_8125(pplat) && version == 0x64) {
+		tx_desc_mode = rtl_mac_ocp_read(TX_DESC_MODE);
+		rtl_mac_ocp_write(TX_DESC_MODE, tx_desc_mode & ~TX_DESC_FMT_STD);
+	}
+
 	RTL_W8(EarlyTxThres, EarlyTxThld);
 
 	/* For gigabit rtl8169 */
 	RTL_W16(RxMaxSize, RxPacketMaxSize);
 
 	/* Set Rx Config register */
-	i = rtl8169_rx_config | (RTL_R32(RxConfig) &
-				 rtl_chip_info[tpc->chipset].RxConfigMask);
+	i = rtl8169_rx_config_for_device(dev);
 	RTL_W32(RxConfig, i);
 
 	/* Set DMA burst size and Interframe Gap Time */
@@ -838,7 +857,7 @@ static void rtl8169_hw_start(struct udevice *dev)
 
 	RTL_W32(RxMissed, 0);
 
-	rtl8169_set_rx_mode();
+	rtl8169_set_rx_mode(dev);
 
 	/* no early-rx interrupts */
 	RTL_W16(MultiIntr, RTL_R16(MultiIntr) & 0xF000);
@@ -1138,6 +1157,7 @@ static int rtl8169_eth_probe(struct udevice *dev)
 	case 0x8126:
 	case 0x8127:
 	case 0x8161:
+	case 0x8162:
 	case 0x8168:
 		region = 2;
 		break;
@@ -1174,6 +1194,16 @@ static int rtl8169_eth_probe(struct udevice *dev)
 	return 0;
 }
 
+static int rtl8169_eth_bind(struct udevice *dev)
+{
+	static unsigned int next_id;
+	char name[24];
+
+	/* ethact resolves devices by name after selecting an ethN alias. */
+	snprintf(name, sizeof(name), "rtl8169#%u", next_id++);
+	return device_set_name(dev, name);
+}
+
 static const struct eth_ops rtl8169_eth_ops = {
 	.start	= rtl8169_eth_start,
 	.send	= rtl8169_eth_send,
@@ -1191,6 +1221,7 @@ U_BOOT_DRIVER(eth_rtl8169) = {
 	.name	= "eth_rtl8169",
 	.id	= UCLASS_ETH,
 	.of_match = rtl8169_eth_ids,
+	.bind	= rtl8169_eth_bind,
 	.probe	= rtl8169_eth_probe,
 	.ops	= &rtl8169_eth_ops,
 	.priv_auto	= sizeof(struct rtl8169_private),
