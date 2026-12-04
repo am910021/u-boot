@@ -730,7 +730,8 @@ static u32 rtl8169_rx_config_for_device(struct udevice *dev)
 	struct pci_child_plat *pplat = dev_get_parent_plat(dev);
 
 	/* Use the RTL8125B fetch setting with legacy 16-byte RX descriptors. */
-	if (pplat->device == 0x8162)
+	if (rtl_is_8125(pplat) &&
+	    rtl_chip_info[tpc->chipset].version == 0x64)
 		return 0x40000c00;
 
 	return rtl8169_rx_config |
