@@ -49,6 +49,7 @@
 #include <asm/cache.h>
 #include <asm/io.h>
 #include <pci.h>
+#include <wait_bit.h>
 #include <linux/bitops.h>
 #include <linux/delay.h>
 #include <linux/printk.h>
@@ -155,6 +156,7 @@ enum RTL8125_registers {
 	TxPoll_8125 = 0x90,
 	RX_DESC_MODE = 0xd8,
 	MACOCP = 0xb0,
+	PHYOCP = 0xb8,
 	RADMFIFO_PROTECT = 0x0402,
 	TX_DESC_MODE = 0xeb58,
 };
@@ -162,6 +164,10 @@ enum RTL8125_registers {
 /* MAC OCP indirect access via the MACOCP register */
 #define RTL8125_OCP_WRITE	0x80000000
 #define RTL8125_OCP_ADDR_SHIFT	16
+#define RTL8125_PHY_OCP_BUSY	BIT(31)
+#define RTL8125_PHY_OCP_BMCR	0xa400
+#define RTL8125_PHY_OCP_ADV	0xa5d4
+#define RTL8125_PHY_ADV_2500	BIT(7)
 #define RX_DESC_CRC_DROP	BIT(0)
 #define RX_DESC_TYPE		BIT(1)
 
@@ -446,6 +452,52 @@ static u16 rtl_mac_ocp_read(u16 reg_addr)
 	RTL_W32(MACOCP, data32);
 
 	return (u16)RTL_R32(MACOCP);
+}
+
+static int rtl8125_phy_ocp_wait(bool ready)
+{
+	return wait_for_bit_le32((void *)(ioaddr + PHYOCP),
+				 RTL8125_PHY_OCP_BUSY, ready, 20, false);
+}
+
+static int rtl8125_phy_ocp_read(u16 reg)
+{
+	RTL_W32(PHYOCP, (u32)(reg / 2) << RTL8125_OCP_ADDR_SHIFT);
+	if (rtl8125_phy_ocp_wait(true))
+		return -ETIMEDOUT;
+
+	return (u16)RTL_R32(PHYOCP);
+}
+
+static int rtl8125_phy_ocp_write(u16 reg, u16 value)
+{
+	RTL_W32(PHYOCP, RTL8125_PHY_OCP_BUSY |
+		((u32)(reg / 2) << RTL8125_OCP_ADDR_SHIFT) | value);
+	return rtl8125_phy_ocp_wait(false);
+}
+
+static int rtl8125b_enable_2500(void)
+{
+	int advertisement, control, ret;
+
+	advertisement = rtl8125_phy_ocp_read(RTL8125_PHY_OCP_ADV);
+	if (advertisement < 0)
+		return advertisement;
+	if (advertisement & RTL8125_PHY_ADV_2500)
+		return 0;
+
+	control = rtl8125_phy_ocp_read(RTL8125_PHY_OCP_BMCR);
+	if (control < 0)
+		return control;
+
+	ret = rtl8125_phy_ocp_write(RTL8125_PHY_OCP_ADV,
+				    advertisement | RTL8125_PHY_ADV_2500);
+	if (ret)
+		return ret;
+
+	return rtl8125_phy_ocp_write(RTL8125_PHY_OCP_BMCR,
+				     control | PHY_Enable_Auto_Nego |
+				     PHY_Restart_Auto_Nego);
 }
 
 static int rtl8169_init_board(unsigned long dev_iobase, const char *name)
@@ -1001,9 +1053,11 @@ INIT - Look for an adapter, this routine's visible to the outside
 
 #define board_found 1
 #define valid_link 0
-static int rtl_init(unsigned long dev_ioaddr, const char *name,
+static int rtl_init(struct udevice *dev, unsigned long dev_ioaddr,
+		    const char *name,
 		    unsigned char *enetaddr)
 {
+	struct pci_child_plat *pplat = dev_get_parent_plat(dev);
 	static int board_idx = -1;
 	int i, rc;
 	int option = -1, Cap10_100 = 0, Cap1000 = 0;
@@ -1039,8 +1093,12 @@ static int rtl_init(unsigned long dev_ioaddr, const char *name,
 	printf("%s: at ioaddr 0x%lx\n", name, ioaddr);
 #endif
 
-	/* if TBI is not endbled */
-	if (!(RTL_R8(PHYstatus) & TBI_Enable)) {
+	if (rtl_is_8125(pplat) && rtl_chip_info[tpc->chipset].version == 0x64) {
+		rc = rtl8125b_enable_2500();
+		if (rc)
+			debug("%s: failed to enable 2.5G advertisement: %d\n",
+			      name, rc);
+	} else if (!(RTL_R8(PHYstatus) & TBI_Enable)) {
 		int val = mdio_read(PHY_AUTO_NEGO_REG);
 
 		option = (board_idx >= MAX_UNITS) ? 0 : media[board_idx];
@@ -1173,7 +1231,7 @@ static int rtl8169_eth_probe(struct udevice *dev)
 					     PCI_REGION_TYPE, PCI_REGION_MEM);
 
 	debug("rtl8169: REALTEK RTL8169 @0x%lx\n", priv->iobase);
-	ret = rtl_init(priv->iobase, dev->name, plat->enetaddr);
+	ret = rtl_init(dev, priv->iobase, dev->name, plat->enetaddr);
 	if (ret < 0) {
 		printf(pr_fmt("failed to initialize card: %d\n"), ret);
 		return ret;
