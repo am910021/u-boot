@@ -257,6 +257,18 @@ int board_late_init(void)
 	else
 		env_set("rk_boot_storage", NULL);
 
+	if (IS_ENABLED(CONFIG_RK3588_FREEBSD_BOOT)) {
+		const char *menu = env_get("fallback_menu");
+		char *name = "fallback_menu";
+
+		/* Refresh the legacy built-in script saved by older firmware. */
+		if (menu && !strcmp(menu,
+		    "freebsdboot; echo \"RK3588 U-Boot 2026.07\"; "
+		    "echo \"Default target: ${freebsd_default_boot}\"; "
+		    "bootmenu ${bootmenu_delay}"))
+			env_set_default_vars(1, &name, 0);
+	}
+
 	return rk_board_late_init();
 }
 

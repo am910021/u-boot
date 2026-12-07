@@ -15,9 +15,9 @@
 	"bootmenu_title=*** RK3588 U-Boot Boot Menu ***\0" \
 	"bootmenu_delay=3\0" \
 	"logo_delay=0\0" \
-	"freebsd_default_boot=auto\0" \
-	"freebsd_watchdog_enable=0\0" \
-	"freebsd_watchdog_timeout=60\0" \
+	"default_boot=auto\0" \
+	"uboot_watchdog_enable=0\0" \
+	"uboot_watchdog_timeout=60\0" \
 	"freebsd_loader=/EFI/FreeBSD/loader.efi\0" \
 	"freebsd_dtb=/dtb/freebsd.dtb\0" \
 	"boot_entry_target=" \
@@ -65,22 +65,22 @@
 			"fdt addr ${fdt_addr_r}; " \
 			"fdt resize 100; " \
 			"fdt set /chosen freebsd,boot-targets " \
-				"\"${freebsd_boot_targets}\"; " \
+				"\"${boot_menu_targets}\"; " \
 			"fdt set /chosen freebsd,boot-target " \
 				"\"${freebsd_iface}${freebsd_devpart}\"; " \
 			"fdt set /chosen freebsd,boot-entry-mode " \
 				"\"${boot_entry_mode}\"; " \
 			"fdt set /chosen freebsd,uboot-watchdog-enabled " \
-				"\"${freebsd_watchdog_active}\"; " \
+				"\"${uboot_watchdog_active}\"; " \
 			"fdt set /chosen freebsd,uboot-watchdog-timeout " \
-				"\"${freebsd_watchdog_timeout}\"; " \
-			"if test -n \"${freebsd_firmware_compat}\"; then " \
+				"\"${uboot_watchdog_timeout}\"; " \
+			"if test -n \"${uboot_firmware_compat}\"; then " \
 				"fdt set /chosen freebsd,uboot-firmware-compat " \
-					"\"${freebsd_firmware_compat}\"; " \
+					"\"${uboot_firmware_compat}\"; " \
 				"fdt set /chosen freebsd,uboot-firmware-size " \
-					"\"${freebsd_firmware_size}\"; " \
+					"\"${uboot_firmware_size}\"; " \
 				"fdt set /chosen freebsd,uboot-firmware-storage " \
-					"\"${freebsd_firmware_storage}\"; " \
+					"\"${uboot_firmware_storage}\"; " \
 			"fi; " \
 			"if load ${freebsd_iface} ${freebsd_devpart} " \
 					"${kernel_addr_r} ${freebsd_loader}; then " \
@@ -89,8 +89,7 @@
 		"fi; echo \"FreeBSD boot failed\"\0" \
 	"fallback_menu=" \
 		"freebsdboot; " \
-		"echo \"RK3588 U-Boot 2026.07\"; " \
-		"echo \"Default target: ${freebsd_default_boot}\"; " \
+		"echo \"Default target: ${default_boot}\"; " \
 		"bootmenu ${bootmenu_delay}\0" \
 	"bootcmd=" \
 		"if test \"${logo_enable}\" = \"1\"; then run show_logo; fi; " \

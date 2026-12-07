@@ -302,10 +302,17 @@ enum freebsd_request_key {
 };
 
 static const char *const freebsd_request_names[FREEBSD_REQUEST_KEYS] = {
-	[FREEBSD_REQUEST_DEFAULT] = "freebsd_default_boot",
+	[FREEBSD_REQUEST_DEFAULT] = "default_boot",
 	[FREEBSD_REQUEST_TITLE] = "bootmenu_title",
 	[FREEBSD_REQUEST_DELAY] = "bootmenu_delay",
 	[FREEBSD_REQUEST_LOGO_DELAY] = "logo_delay",
+	[FREEBSD_REQUEST_WATCHDOG_ENABLE] = "uboot_watchdog_enable",
+	[FREEBSD_REQUEST_WATCHDOG_TIMEOUT] = "uboot_watchdog_timeout",
+};
+
+/* Accept ESP requests and saved settings from older firmware. */
+static const char *const legacy_request_names[FREEBSD_REQUEST_KEYS] = {
+	[FREEBSD_REQUEST_DEFAULT] = "freebsd_default_boot",
 	[FREEBSD_REQUEST_WATCHDOG_ENABLE] = "freebsd_watchdog_enable",
 	[FREEBSD_REQUEST_WATCHDOG_TIMEOUT] = "freebsd_watchdog_timeout",
 };
@@ -394,7 +401,9 @@ static int freebsd_request_set(struct freebsd_request *request,
 	int key;
 
 	for (key = 0; key < FREEBSD_REQUEST_KEYS; key++) {
-		if (!strcmp(name, freebsd_request_names[key]))
+		if (!strcmp(name, freebsd_request_names[key]) ||
+		    (legacy_request_names[key] &&
+		     !strcmp(name, legacy_request_names[key])))
 			break;
 	}
 	if (key == FREEBSD_REQUEST_KEYS || request->present[key] ||
@@ -1254,8 +1263,8 @@ static void freebsd_clear_menu(void)
 
 static void freebsd_configure_watchdog(void)
 {
-	const char *enabled = env_get("freebsd_watchdog_enable");
-	const char *timeout = env_get("freebsd_watchdog_timeout");
+	const char *enabled = env_get("uboot_watchdog_enable");
+	const char *timeout = env_get("uboot_watchdog_timeout");
 #if CONFIG_IS_ENABLED(WDT)
 	struct udevice *dev;
 	ulong seconds;
@@ -1263,14 +1272,14 @@ static void freebsd_configure_watchdog(void)
 #endif
 
 	if (!enabled) {
-		env_set("freebsd_watchdog_enable", "0");
+		env_set("uboot_watchdog_enable", "0");
 		enabled = "0";
 	}
 	if (!timeout) {
-		env_set("freebsd_watchdog_timeout", "60");
+		env_set("uboot_watchdog_timeout", "60");
 		timeout = "60";
 	}
-	env_set("freebsd_watchdog_active", "0");
+	env_set("uboot_watchdog_active", "0");
 
 #if CONFIG_IS_ENABLED(WDT)
 	if (uclass_get_device(UCLASS_WDT, 0, &dev)) {
@@ -1294,7 +1303,7 @@ static void freebsd_configure_watchdog(void)
 		printf("U-Boot watchdog: start failed (%d)\n", ret);
 		return;
 	}
-	env_set("freebsd_watchdog_active", "1");
+	env_set("uboot_watchdog_active", "1");
 #else
 	if (!strcmp(enabled, "1"))
 		puts("U-Boot watchdog requested but unavailable\n");
@@ -1708,6 +1717,22 @@ static bool freebsd_request_mmc(bool sd)
 	return false;
 }
 
+static void boot_migrate_settings(void)
+{
+	int key;
+
+	for (key = 0; key < FREEBSD_REQUEST_KEYS; key++) {
+		const char *legacy = legacy_request_names[key];
+		const char *value;
+
+		if (!legacy || env_get(freebsd_request_names[key]))
+			continue;
+		value = env_get(legacy);
+		if (value && env_set(freebsd_request_names[key], value))
+			printf("Could not migrate U-Boot setting %s\n", legacy);
+	}
+}
+
 static int freebsd_build_menu(void)
 {
 	static const char *const runtime_defaults[] = {
@@ -1732,16 +1757,17 @@ static int freebsd_build_menu(void)
 	env_set_default_vars(ARRAY_SIZE(runtime_defaults),
 			     (char * const *)runtime_defaults, 0);
 #if IS_ENABLED(CONFIG_RK3588_FREEBSD_SPI_UPDATE)
-	env_set("freebsd_firmware_compat",
+	env_set("uboot_firmware_compat",
 		CONFIG_RK3588_FREEBSD_SPI_COMPAT);
 	snprintf(firmware_size, sizeof(firmware_size), "%u", CONFIG_ENV_OFFSET);
-	env_set("freebsd_firmware_size", firmware_size);
-	env_set("freebsd_firmware_storage", freebsd_firmware_storage());
+	env_set("uboot_firmware_size", firmware_size);
+	env_set("uboot_firmware_storage", freebsd_firmware_storage());
 #else
-	env_set("freebsd_firmware_compat", NULL);
-	env_set("freebsd_firmware_size", NULL);
-	env_set("freebsd_firmware_storage", NULL);
+	env_set("uboot_firmware_compat", NULL);
+	env_set("uboot_firmware_size", NULL);
+	env_set("uboot_firmware_storage", NULL);
 #endif
+	boot_migrate_settings();
 	freebsd_configure_watchdog();
 	freebsd_clear_menu();
 	mmc_initialize(NULL);
@@ -1773,7 +1799,7 @@ static int freebsd_build_menu(void)
 		freebsd_configure_watchdog();
 	}
 
-	wanted = env_get("freebsd_default_boot");
+	wanted = env_get("default_boot");
 	freebsd_scan_mmc(false, wanted, targets, sizeof(targets), &index,
 			 &default_index);
 	freebsd_scan_mmc(true, wanted, targets, sizeof(targets), &index,
@@ -1788,7 +1814,7 @@ static int freebsd_build_menu(void)
 	if (scsi_ready)
 		freebsd_scan_uclass(UCLASS_SCSI, "SATA/SCSI", wanted, targets,
 				    sizeof(targets), &index, &default_index);
-	if (env_set("freebsd_boot_targets", targets))
+	if (env_set("boot_menu_targets", targets))
 		return -ENOMEM;
 
 	snprintf(value, sizeof(value), "bootmenu_%d", index);
