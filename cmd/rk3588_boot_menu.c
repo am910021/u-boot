@@ -261,40 +261,75 @@ static bool freebsd_other_bootable(bool target_spi, int target_mmc)
 	return false;
 }
 
+static bool freebsd_mmc_update_range(struct blk_desc *target,
+				     const u8 *image, u8 *verify,
+				     lbaint_t first, lbaint_t blocks)
+{
+	return blk_dwrite(target, first, blocks, image + first * 512) == blocks &&
+		blk_dread(target, first, blocks, verify + first * 512) == blocks;
+}
+
 static int freebsd_update_mmc(struct freebsd_spi_update *update, void *verify)
 {
-	struct disk_partition info;
 	struct blk_desc *target;
-	lbaint_t first = 64;
-	lbaint_t blocks = update->image_size / 512 - first;
+	const char *boot_path;
+	struct udevice *boot_dev;
+	const lbaint_t first = FREEBSD_BOOT_HEADER_OFFSET / 512;
+	const lbaint_t end = update->image_size / 512;
+	const lbaint_t env_first = RK3588_LAYOUT2_ENV_START / 512;
+	const lbaint_t env_end = RK3588_LAYOUT2_ENV_END / 512;
+	const size_t env_size = RK3588_LAYOUT2_ENV_END - RK3588_LAYOUT2_ENV_START;
+	u8 *slots = (u8 *)verify + RK3588_LAYOUT2_ENV_START;
+	u8 before[SHA256_SUM_LEN], after[SHA256_SUM_LEN];
 	int devnum = mmc_get_env_dev();
 
-	target = blk_get_devnum_by_uclass_id(UCLASS_MMC, devnum);
-	if (!target || target->blksz != 512 || part_get_info(target, 1, &info) ||
-	    strcmp(info.name, "rk3588_firmware") || info.start > first ||
-	    info.start + info.size <
-		CONFIG_RK3588_FREEBSD_SPI_LAYOUT_MIB * SZ_1M / 512) {
-		printf("MMC update rejected: invalid rk3588_firmware partition\n");
+	if (RK3588_LAYOUT2) {
+		boot_path = ofnode_read_chosen_string("u-boot,spl-boot-device");
+		if (!boot_path ||
+		    uclass_get_device_by_ofnode(UCLASS_MMC, ofnode_path(boot_path),
+					      &boot_dev) || dev_seq(boot_dev) != devnum) {
+			puts("MMC update rejected: cannot identify the SPL boot device\n");
+			return -EINVAL;
+		}
+	}
+	if (freebsd_mmc_firmware_target(devnum, &target)) {
+		puts("MMC update rejected: invalid rk3588_firmware partition\n");
 		return -EINVAL;
+	}
+	if (RK3588_LAYOUT2) {
+		if (blk_dread(target, env_first, env_end - env_first, slots) !=
+		    env_end - env_first)
+			return -EIO;
+		sha256_csum_wd(slots, env_size, before, CHUNKSZ_SHA256);
 	}
 	if (freebsd_remove_path(update->desc, update->part,
 				 FREEBSD_SPI_REQUEST_PATH)) {
-		printf("MMC update cancelled: request is not one-shot\n");
+		puts("MMC update cancelled: request is not one-shot\n");
 		return -ECANCELED;
 	}
 	printf("Updating MMC firmware on mmc%d; do not remove power\n", devnum);
-	if (blk_dwrite(target, first, blocks,
-		       (u8 *)update->image + first * 512) != blocks ||
-	    blk_dread(target, first, blocks,
-		      (u8 *)verify + first * 512) != blocks ||
-	    memcmp((u8 *)update->image + first * 512,
-		   (u8 *)verify + first * 512, blocks * 512)) {
-		printf("MMC UPDATE FAILED: do not reset; use Maskrom recovery\n");
+	if (RK3588_LAYOUT2) {
+		if (!freebsd_mmc_update_range(target, update->image, verify,
+					      env_end, end - env_end) ||
+		    !freebsd_mmc_update_range(target, update->image, verify,
+					      first, env_first - first) ||
+		    blk_dread(target, env_first, env_end - env_first, slots) !=
+		    env_end - env_first)
+			return -EIO;
+		sha256_csum_wd(slots, env_size, after, CHUNKSZ_SHA256);
+		if (memcmp(before, after, sizeof(before)))
+			return -EIO;
+		/* The update image carries erased bytes in the preserved slots. */
+		memset(slots, 0xff, env_size);
+	} else if (!freebsd_mmc_update_range(target, update->image, verify,
+					    first, end - first)) {
 		return -EIO;
 	}
+	/* LBA 0 through 63 contain GPT metadata and are never written. */
 	memcpy(verify, update->image, first * 512);
 	return 0;
 }
+
 #endif
 
 enum freebsd_request_key {
@@ -859,14 +894,13 @@ static int freebsd_apply_spi_update(bool usb_ready, bool nvme_ready,
 		goto out;
 	}
 	if (RK3588_LAYOUT2 &&
-	    (strcmp(storage, "SPI") ||
-	     !freebsd_boot_header_valid((u8 *)update.image +
+	    (!freebsd_boot_header_valid((u8 *)update.image +
 					 FREEBSD_BOOT_HEADER_OFFSET,
 					 (u8 *)update.image +
 					 CONFIG_SYS_SPI_U_BOOT_OFFS) ||
 	     memchr_inv((u8 *)update.image + RK3588_LAYOUT2_ENV_START, 0xff,
 			RK3588_LAYOUT2_ENV_END - RK3588_LAYOUT2_ENV_START))) {
-		puts("Firmware update rejected: expected a SPI image with valid boot headers and blank environment slots\n");
+		puts("Firmware update rejected: expected valid boot headers and blank environment slots\n");
 		goto out;
 	}
 	printf("Firmware compatibility: %s\n", candidate_compat +
@@ -888,8 +922,9 @@ static int freebsd_apply_spi_update(bool usb_ready, bool nvme_ready,
 	if (!strcmp(storage, "MMC")) {
 		ret = freebsd_update_mmc(&update, verify);
 		if (ret) {
-			if (ret == -EINVAL || ret == -ECANCELED)
-				ret = 0;
+			if (ret != -EINVAL && ret != -ECANCELED)
+				goto update_failed;
+			ret = 0;
 			goto out_verify;
 		}
 		goto verify_update;
@@ -967,7 +1002,7 @@ verify_update:
 		goto update_failed;
 	}
 
-	printf("SPI firmware read-back verification passed; resetting\n");
+	printf("%s firmware read-back verification passed; resetting\n", storage);
 	unmap_sysmem(verify);
 	free(update.image);
 	do_reset(NULL, 0, 0, NULL);
@@ -975,7 +1010,8 @@ verify_update:
 
 update_failed:
 	ret = -EIO;
-	printf("SPI UPDATE FAILED: do not reset; use the U-Boot CLI or Maskrom recovery\n");
+	printf("%s UPDATE FAILED: do not reset; use the U-Boot CLI or Maskrom recovery\n",
+	       storage);
 out_verify:
 	unmap_sysmem(verify);
 out:
