@@ -19,7 +19,7 @@
 	"uboot_watchdog_enable=0\0" \
 	"uboot_watchdog_timeout=60\0" \
 	"freebsd_loader=/EFI/FreeBSD/loader.efi\0" \
-	"freebsd_dtb=/dtb/freebsd.dtb\0" \
+	"dtb_esp_path=/dtb/os.dtb\0" \
 	"boot_entry_target=" \
 		"if test \"${boot_entry_type}\" = \"efi\"; then " \
 			"setenv freebsd_iface ${boot_entry_iface}; " \
@@ -60,8 +60,7 @@
 	"boot_freebsd_target=" \
 		"echo \"Trying FreeBSD from ${freebsd_iface} " \
 			"${freebsd_devpart}\"; " \
-		"if load ${freebsd_iface} ${freebsd_devpart} ${fdt_addr_r} " \
-				"${freebsd_dtb}; then " \
+		"if rk3588dtb ${freebsd_iface} ${freebsd_devpart}; then " \
 			"fdt addr ${fdt_addr_r}; " \
 			"fdt resize 100; " \
 			"fdt set /chosen freebsd,boot-targets " \

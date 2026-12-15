@@ -36,7 +36,10 @@ obj-$(CONFIG_CMD_BMP) += bmp.o
 obj-$(CONFIG_CMD_BOOTCOUNT) += bootcount.o
 obj-$(CONFIG_CMD_BOOTEFI) += bootefi.o
 obj-$(CONFIG_CMD_BOOTMENU) += bootmenu.o
-obj-$(CONFIG_RK3588_FREEBSD_BOOT) += rk3588_boot_menu.o
+obj-$(CONFIG_RK3588_FREEBSD_BOOT) += rk3588_boot_menu.o rk3588_os_dtb.o
+ifneq ($(RK3588_OS_DTB),)
+CFLAGS_rk3588_os_dtb.o += -DRK3588_OS_DTB='"$(RK3588_OS_DTB)"'
+endif
 obj-$(CONFIG_CMD_BOOTSTAGE) += bootstage.o
 obj-$(CONFIG_CMD_BOOTZ) += bootz.o
 obj-$(CONFIG_CMD_BOOTI) += booti.o
