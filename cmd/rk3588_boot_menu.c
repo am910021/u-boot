@@ -47,6 +47,12 @@
 #define FREEBSD_SPI_16M_UPDATE_SIZE	(16 * SZ_1M - SZ_512K)
 #define FREEBSD_SPI_32M_UPDATE_SIZE	(32 * SZ_1M - SZ_512K)
 #define FREEBSD_BOOT_HEADER_OFFSET	SZ_32K
+#define RK3588_LAYOUT2_ENV_START	SZ_512K
+#define RK3588_LAYOUT2_ENV_END		(SZ_1M + SZ_512K)
+#define RK3588_LAYOUT2			(CONFIG_ENV_OFFSET == RK3588_LAYOUT2_ENV_START)
+#define RK3588_FW_UPDATE_SIZE		(RK3588_LAYOUT2 ? \
+	(CONFIG_RK3588_FREEBSD_SPI_LAYOUT_MIB * SZ_1M - SZ_512K) : \
+	CONFIG_ENV_OFFSET)
 #define FREEBSD_MMC_FIT_OFFSET		(8 * SZ_1M)
 
 #if CONFIG_RK3588_FREEBSD_SPI_LAYOUT_MIB != 16 && \
@@ -131,7 +137,7 @@ static bool freebsd_spi_16m_to_32m(const char *candidate, size_t image_size)
 	size_t current_len = strlen(freebsd_spi_compat_marker);
 	size_t suffix_len = sizeof(old_suffix) - 1;
 
-	if (CONFIG_RK3588_FREEBSD_SPI_LAYOUT_MIB != 16 ||
+	if (RK3588_LAYOUT2 || CONFIG_RK3588_FREEBSD_SPI_LAYOUT_MIB != 16 ||
 	    image_size != FREEBSD_SPI_32M_UPDATE_SIZE ||
 	    current_len < suffix_len ||
 	    strcmp(freebsd_spi_compat_marker + current_len - suffix_len,
@@ -210,8 +216,8 @@ static bool freebsd_target_bootable(bool spi, int devnum, bool disabled)
 	struct blk_desc *disk;
 	u8 header[512], fit[512], marker[512];
 	u32 fit_offset = spi ? CONFIG_SYS_SPI_U_BOOT_OFFS :
-		FREEBSD_MMC_FIT_OFFSET;
-	u32 marker_offset = CONFIG_ENV_OFFSET - 512;
+		(RK3588_LAYOUT2 ? CONFIG_SYS_SPI_U_BOOT_OFFS : FREEBSD_MMC_FIT_OFFSET);
+	u32 marker_offset = RK3588_FW_UPDATE_SIZE - 512;
 
 	if (spi) {
 		if (spi_flash_probe_bus_cs(CONFIG_SF_DEFAULT_BUS,
@@ -646,8 +652,8 @@ static int freebsd_read_spi_request(struct blk_desc *desc, int part,
 				return -EINVAL;
 			value = simple_strtoul(equal, &end, 10);
 			if (!*equal || *end ||
-			    (value != CONFIG_ENV_OFFSET &&
-			     (CONFIG_RK3588_FREEBSD_SPI_LAYOUT_MIB != 16 ||
+			    (value != RK3588_FW_UPDATE_SIZE &&
+			     (RK3588_LAYOUT2 || CONFIG_RK3588_FREEBSD_SPI_LAYOUT_MIB != 16 ||
 			      value != FREEBSD_SPI_32M_UPDATE_SIZE)))
 				return -EINVAL;
 			update->image_size = value;
@@ -798,6 +804,7 @@ static int freebsd_apply_spi_update(bool usb_ready, bool nvme_ready,
 	const char *storage;
 	void *verify = NULL;
 	u8 digest[SHA256_SUM_LEN];
+	u8 env_digest[SHA256_SUM_LEN];
 	ulong image_addr;
 	ulong verify_addr;
 	bool found;
@@ -826,7 +833,7 @@ static int freebsd_apply_spi_update(bool usb_ready, bool nvme_ready,
 	if (ret || (strcmp(candidate_compat, freebsd_spi_compat_marker) &&
 		    !migrate) ||
 	    (!strcmp(candidate_compat, freebsd_spi_compat_marker) &&
-	     update.image_size != CONFIG_ENV_OFFSET)) {
+	     update.image_size != RK3588_FW_UPDATE_SIZE)) {
 		if (ret)
 			printf("SPI update rejected: invalid compatibility marker (%d)\n",
 			       ret);
@@ -849,6 +856,17 @@ static int freebsd_apply_spi_update(bool usb_ready, bool nvme_ready,
 		printf("SPI update rejected: invalid firmware version marker (%d)\n",
 		       ret);
 		ret = 0;
+		goto out;
+	}
+	if (RK3588_LAYOUT2 &&
+	    (strcmp(storage, "SPI") ||
+	     !freebsd_boot_header_valid((u8 *)update.image +
+					 FREEBSD_BOOT_HEADER_OFFSET,
+					 (u8 *)update.image +
+					 CONFIG_SYS_SPI_U_BOOT_OFFS) ||
+	     memchr_inv((u8 *)update.image + RK3588_LAYOUT2_ENV_START, 0xff,
+			RK3588_LAYOUT2_ENV_END - RK3588_LAYOUT2_ENV_START))) {
+		puts("Firmware update rejected: expected a SPI image with valid boot headers and blank environment slots\n");
 		goto out;
 	}
 	printf("Firmware compatibility: %s\n", candidate_compat +
@@ -899,6 +917,17 @@ static int freebsd_apply_spi_update(bool usb_ready, bool nvme_ready,
 		}
 		goto verify_update;
 	}
+	if (RK3588_LAYOUT2) {
+		if (run_commandf("sf read %lx %x %x", verify_addr,
+				 RK3588_LAYOUT2_ENV_START,
+				 RK3588_LAYOUT2_ENV_END - RK3588_LAYOUT2_ENV_START)) {
+			ret = -EIO;
+			goto out_verify;
+		}
+		sha256_csum_wd(verify,
+			       RK3588_LAYOUT2_ENV_END - RK3588_LAYOUT2_ENV_START,
+			       env_digest, CHUNKSZ_SHA256);
+	}
 	if (freebsd_remove_path(update.desc, update.part,
 				 FREEBSD_SPI_REQUEST_PATH)) {
 		printf("SPI update cancelled: request is not one-shot\n");
@@ -907,12 +936,29 @@ static int freebsd_apply_spi_update(bool usb_ready, bool nvme_ready,
 
 	image_addr = map_to_sysmem(update.image);
 	printf("Updating SPI firmware; do not remove power\n");
-	if (run_commandf("sf update %lx 0 %zx", image_addr,
-			 update.image_size) ||
-	    run_commandf("sf read %lx 0 %zx", verify_addr,
-			 update.image_size)) {
-		ret = -EIO;
+	if (RK3588_LAYOUT2) {
+		if (run_commandf("sf update %lx %x %zx",
+				 image_addr + RK3588_LAYOUT2_ENV_END,
+				 RK3588_LAYOUT2_ENV_END,
+				 update.image_size - RK3588_LAYOUT2_ENV_END) ||
+		    run_commandf("sf update %lx 0 %x", image_addr,
+				 RK3588_LAYOUT2_ENV_START))
+			goto update_failed;
+	} else if (run_commandf("sf update %lx 0 %zx", image_addr,
+				update.image_size)) {
 		goto update_failed;
+	}
+	if (run_commandf("sf read %lx 0 %zx", verify_addr, update.image_size))
+		goto update_failed;
+	if (RK3588_LAYOUT2) {
+		void *slots = (u8 *)verify + RK3588_LAYOUT2_ENV_START;
+		size_t slots_size = RK3588_LAYOUT2_ENV_END - RK3588_LAYOUT2_ENV_START;
+
+		sha256_csum_wd(slots, slots_size, digest, CHUNKSZ_SHA256);
+		if (memcmp(env_digest, digest, sizeof(digest)))
+			goto update_failed;
+		/* The update image carries erased bytes in the preserved slots. */
+		memset(slots, 0xff, slots_size);
 	}
 verify_update:
 	sha256_csum_wd(verify, update.image_size, digest, CHUNKSZ_SHA256);
@@ -928,6 +974,7 @@ verify_update:
 	return -EIO;
 
 update_failed:
+	ret = -EIO;
 	printf("SPI UPDATE FAILED: do not reset; use the U-Boot CLI or Maskrom recovery\n");
 out_verify:
 	unmap_sysmem(verify);
@@ -953,6 +1000,10 @@ static int do_rkspi(struct cmd_tbl *cmdtp, int flag, int argc,
 
 	if (argc != 5 || strcmp(argv[1], "install"))
 		return CMD_RET_USAGE;
+	if (RK3588_LAYOUT2) {
+		puts("SPI install is unavailable for the unified layout; use a same-layout ESP update\n");
+		return CMD_RET_FAILURE;
+	}
 	if (fs_set_blk_dev(argv[2], argv[3], FS_TYPE_ANY) ||
 	    fs_size(argv[4], &size) ||
 	    (size != CONFIG_ENV_OFFSET &&
@@ -1759,7 +1810,7 @@ static int freebsd_build_menu(void)
 #if IS_ENABLED(CONFIG_RK3588_FREEBSD_SPI_UPDATE)
 	env_set("uboot_firmware_compat",
 		CONFIG_RK3588_FREEBSD_SPI_COMPAT);
-	snprintf(firmware_size, sizeof(firmware_size), "%u", CONFIG_ENV_OFFSET);
+	snprintf(firmware_size, sizeof(firmware_size), "%u", RK3588_FW_UPDATE_SIZE);
 	env_set("uboot_firmware_size", firmware_size);
 	env_set("uboot_firmware_storage", freebsd_firmware_storage());
 #else
