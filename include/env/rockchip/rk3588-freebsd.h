@@ -62,7 +62,7 @@
 			"${freebsd_devpart}\"; " \
 		"if rk3588dtb ${freebsd_iface} ${freebsd_devpart}; then " \
 			"fdt addr ${fdt_addr_r}; " \
-			"fdt resize 100; " \
+			"fdt resize 1000; " \
 			"fdt set /chosen freebsd,boot-targets " \
 				"\"${boot_menu_targets}\"; " \
 			"fdt set /chosen freebsd,boot-target " \
