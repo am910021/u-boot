@@ -4,6 +4,15 @@
 #define __ENV_ROCKCHIP_RK3588_FREEBSD_H
 
 #ifdef CONFIG_RK3588_FREEBSD_SHOW_LOGO
+#if defined(CONFIG_SYS_SPI_U_BOOT_OFFS) && CONFIG_SYS_SPI_U_BOOT_OFFS == 0x200000 && \
+    defined(CONFIG_RK3588_FREEBSD_SPI_LAYOUT_MIB) && CONFIG_RK3588_FREEBSD_SPI_LAYOUT_MIB == 32
+#define RK3588_LOGO_LBA "0xe000"
+#define RK3588_LOGO_OFFSET "0x1c00000"
+#else
+#define RK3588_LOGO_LBA "0x6000"
+#define RK3588_LOGO_OFFSET "0xc00000"
+#endif
+
 #define RK3588_FREEBSD_LOGO_SETTING	"logo_enable=1\0"
 #else
 #define RK3588_FREEBSD_LOGO_SETTING	"logo_enable=0\0"
@@ -33,14 +42,14 @@
 	RK3588_FREEBSD_LOGO_SETTING \
 	"load_logo_mmc=" \
 		"if mmc dev ${logo_mmcdev}; then " \
-			"if mmc read ${loadaddr} 0x6000 0x2000; then " \
+			"if mmc read ${loadaddr} " RK3588_LOGO_LBA " 0x2000; then " \
 				"setenv logo_loaded 1; " \
 			"fi; " \
 		"fi\0" \
 	"show_logo=" \
 		"setenv logo_loaded 0; " \
 		"if test \"${rk_boot_storage}\" = \"9\"; then " \
-			"if sf probe && sf read ${loadaddr} 0xc00000 0x400000; then " \
+			"if sf probe && sf read ${loadaddr} " RK3588_LOGO_OFFSET " 0x400000; then " \
 				"setenv logo_loaded 1; " \
 			"fi; " \
 		"elif test \"${rk_boot_storage}\" = \"1\"; then " \

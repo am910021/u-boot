@@ -50,6 +50,9 @@
 #define RK3588_LAYOUT2_ENV_START	SZ_512K
 #define RK3588_LAYOUT2_ENV_END		(SZ_1M + SZ_512K)
 #define RK3588_LAYOUT2			(CONFIG_ENV_OFFSET == RK3588_LAYOUT2_ENV_START)
+#define RK3588_LAYOUT3			(RK3588_LAYOUT2 && CONFIG_SYS_SPI_U_BOOT_OFFS == SZ_2M)
+#define RK3588_FW_TARGET_OFFSET(size)	(RK3588_LAYOUT3 ? RK3588_LAYOUT2_ENV_END : \
+	((size) - FREEBSD_FW_TARGET_SECTOR_SIZE))
 #define RK3588_FW_UPDATE_SIZE		(RK3588_LAYOUT2 ? \
 	(CONFIG_RK3588_FREEBSD_SPI_LAYOUT_MIB * SZ_1M - SZ_512K) : \
 	CONFIG_ENV_OFFSET)
@@ -169,9 +172,13 @@ static int freebsd_check_firmware_target(const void *image, size_t image_size,
 	size_t available;
 	size_t board_len;
 
-	if (!storage || !board_end || image_size < FREEBSD_FW_TARGET_SECTOR_SIZE)
+	if (!storage || !board_end || image_size < FREEBSD_FW_TARGET_SECTOR_SIZE ||
+	    (image_size != FREEBSD_FW_TARGET_SECTOR_SIZE &&
+	     RK3588_FW_TARGET_OFFSET(image_size) >
+	     image_size - FREEBSD_FW_TARGET_SECTOR_SIZE))
 		return -EINVAL;
-	marker = image + image_size - FREEBSD_FW_TARGET_SECTOR_SIZE;
+	marker = image + (image_size == FREEBSD_FW_TARGET_SECTOR_SIZE ?
+			  0 : RK3588_FW_TARGET_OFFSET(image_size));
 	available = FREEBSD_FW_TARGET_SECTOR_SIZE;
 	if (memcmp(marker, FREEBSD_FW_TARGET_PREFIX,
 		   sizeof(FREEBSD_FW_TARGET_PREFIX) - 1) ||
@@ -217,7 +224,7 @@ static bool freebsd_target_bootable(bool spi, int devnum, bool disabled)
 	u8 header[512], fit[512], marker[512];
 	u32 fit_offset = spi ? CONFIG_SYS_SPI_U_BOOT_OFFS :
 		(RK3588_LAYOUT2 ? CONFIG_SYS_SPI_U_BOOT_OFFS : FREEBSD_MMC_FIT_OFFSET);
-	u32 marker_offset = RK3588_FW_UPDATE_SIZE - 512;
+	u32 marker_offset = RK3588_FW_TARGET_OFFSET(RK3588_FW_UPDATE_SIZE);
 
 	if (spi) {
 		if (spi_flash_probe_bus_cs(CONFIG_SF_DEFAULT_BUS,
