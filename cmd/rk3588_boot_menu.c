@@ -25,8 +25,6 @@
 #include <linux/sizes.h>
 #endif
 
-#define FREEBSD_LOADER_PATH	"/EFI/FreeBSD/loader.efi"
-#define FREEBSD_MENU_NAME_PATH	"/uboot-menu-name"
 #define FREEBSD_MENU_NAME_SIZE	32
 #define FREEBSD_ENTRY_PATH	"/uboot-boot-entry.conf"
 #define FREEBSD_ENTRY_SIZE	1024
@@ -35,6 +33,9 @@
 #define FREEBSD_REQUEST_SIZE	512
 #define FREEBSD_MAX_ENTRIES	96
 #define FREEBSD_TARGETS_SIZE	(FREEBSD_MAX_ENTRIES * 16)
+
+static int freebsd_remove_path(struct blk_desc *desc, int part,
+			       const char *path);
 
 #if IS_ENABLED(CONFIG_RK3588_FREEBSD_SPI_UPDATE)
 #define FREEBSD_SPI_REQUEST_PATH	"/uboot-spi-update.request"
@@ -75,9 +76,6 @@ struct freebsd_spi_update {
 	size_t image_size;
 	u8 digest[SHA256_SUM_LEN];
 };
-
-static int freebsd_remove_path(struct blk_desc *desc, int part,
-			       const char *path);
 
 static int freebsd_find_image_marker(const void *image, size_t image_size,
 				     const char *prefix, size_t prefix_size,
@@ -358,13 +356,6 @@ static const char *const freebsd_request_names[FREEBSD_REQUEST_KEYS] = {
 	[FREEBSD_REQUEST_WATCHDOG_TIMEOUT] = "uboot_watchdog_timeout",
 };
 
-/* Accept ESP requests and saved settings from older firmware. */
-static const char *const legacy_request_names[FREEBSD_REQUEST_KEYS] = {
-	[FREEBSD_REQUEST_DEFAULT] = "freebsd_default_boot",
-	[FREEBSD_REQUEST_WATCHDOG_ENABLE] = "freebsd_watchdog_enable",
-	[FREEBSD_REQUEST_WATCHDOG_TIMEOUT] = "freebsd_watchdog_timeout",
-};
-
 struct freebsd_request {
 	char value[FREEBSD_REQUEST_KEYS][96];
 	bool present[FREEBSD_REQUEST_KEYS];
@@ -449,9 +440,7 @@ static int freebsd_request_set(struct freebsd_request *request,
 	int key;
 
 	for (key = 0; key < FREEBSD_REQUEST_KEYS; key++) {
-		if (!strcmp(name, freebsd_request_names[key]) ||
-		    (legacy_request_names[key] &&
-		     !strcmp(name, legacy_request_names[key])))
+		if (!strcmp(name, freebsd_request_names[key]))
 			break;
 	}
 	if (key == FREEBSD_REQUEST_KEYS || request->present[key] ||
@@ -561,8 +550,11 @@ static int freebsd_apply_request(struct blk_desc *desc, int part)
 			break;
 		}
 	}
-	if (ret)
+	if (ret) {
+		/* Only malformed requests may be discarded. */
+		ret = -EIO;
 		goto restore;
+	}
 
 	printf("Accepted %s from %s%d:%d\n", FREEBSD_REQUEST_PATH,
 	       blk_get_uclass_name(desc->uclass_id), desc->devnum, part);
@@ -595,11 +587,14 @@ static bool freebsd_request_on_desc(struct blk_desc *desc)
 		ret = freebsd_apply_request(desc, part);
 		if (!ret)
 			return true;
-		if (ret == -EINVAL)
-			printf("Ignoring invalid %s on %s%d:%d\n",
+		if (ret == -EINVAL) {
+			printf("Rejecting invalid %s on %s%d:%d\n",
 			       FREEBSD_REQUEST_PATH,
 			       blk_get_uclass_name(desc->uclass_id),
 			       desc->devnum, part);
+			if (info.bootable & PART_EFI_SYSTEM_PARTITION)
+				freebsd_remove_path(desc, part, FREEBSD_REQUEST_PATH);
+		}
 	}
 
 	return false;
@@ -1526,6 +1521,8 @@ static int freebsd_read_entry(struct blk_desc *desc, int part,
 	    fs_read(FREEBSD_ENTRY_PATH, map_to_sysmem(data), 0, size,
 		    &actread) || actread != size)
 		return -EIO;
+	if (memchr(data, '\0', size))
+		return -EINVAL;
 	data[size] = '\0';
 	return freebsd_parse_entry(data, entry);
 }
@@ -1560,7 +1557,6 @@ static int freebsd_entry_selftest(void)
 
 static int freebsd_add_entry(const char *label, const char *ifname,
 			     const char *menu_name, int devnum, int part,
-			     bool config_entry,
 			     const char *wanted,
 			     char *targets, size_t targets_size,
 			     int *index, int *default_index)
@@ -1577,17 +1573,8 @@ static int freebsd_add_entry(const char *label, const char *ifname,
 	snprintf(devpart, sizeof(devpart), "%d:%d", devnum, part);
 	snprintf(target, sizeof(target), "%s%s", ifname, devpart);
 	snprintf(name, sizeof(name), "bootmenu_%d", *index);
-	if (config_entry) {
-		snprintf(command, sizeof(command), "freebsdboot boot %s %s",
-			 ifname, devpart);
-	} else {
-		snprintf(command, sizeof(command),
-			 "setenv boot_entry_mode legacy-efi; "
-			 "setenv freebsd_iface %s; setenv freebsd_devpart %s; "
-			 "echo RK3588-BOOT-TARGET %s%s MODE legacy-efi; "
-			 "run boot_freebsd_target",
-			 ifname, devpart, ifname, devpart);
-	}
+	snprintf(command, sizeof(command), "freebsdboot boot %s %s",
+		 ifname, devpart);
 	snprintf(value, sizeof(value), "%-32.32s - %s (%s)=%s",
 		 menu_name, label, target, command);
 	if (strlen(targets) + strlen(target) + (targets[0] ? 1 : 0) >=
@@ -1606,39 +1593,6 @@ static int freebsd_add_entry(const char *label, const char *ifname,
 	return 0;
 }
 
-static void freebsd_read_menu_name(struct blk_desc *desc, int part,
-				   char *name)
-{
-	loff_t actread;
-	loff_t size;
-	int i;
-
-	strcpy(name, "Unknown");
-	if (fs_set_blk_dev_with_part(desc, part) ||
-	    fs_size(FREEBSD_MENU_NAME_PATH, &size) || size <= 0)
-		return;
-	size = min_t(loff_t, size, FREEBSD_MENU_NAME_SIZE);
-	if (fs_set_blk_dev_with_part(desc, part) ||
-	    fs_read(FREEBSD_MENU_NAME_PATH, map_to_sysmem(name), 0, size,
-		    &actread) || actread != size)
-		goto invalid;
-
-	name[size] = '\0';
-	for (i = 0; i < size && name[i] != '\n' && name[i] != '\r'; i++) {
-		if (!isprint((unsigned char)name[i]) || name[i] == '=')
-			goto invalid;
-	}
-	while (i > 0 && name[i - 1] == ' ')
-		i--;
-	if (!i)
-		goto invalid;
-	name[i] = '\0';
-	return;
-
-invalid:
-	strcpy(name, "Unknown");
-}
-
 static void freebsd_scan_desc(struct blk_desc *desc, const char *label,
 			      const char *wanted, char *targets,
 			      size_t targets_size, int *index,
@@ -1646,10 +1600,8 @@ static void freebsd_scan_desc(struct blk_desc *desc, const char *label,
 {
 	struct disk_partition info;
 	const char *ifname = blk_get_uclass_name(desc->uclass_id);
-	char menu_name[FREEBSD_MENU_NAME_SIZE + 1];
-	char legacy_name[FREEBSD_MENU_NAME_SIZE + 1];
 	struct freebsd_entry entry;
-	int part;
+	int boot_part, part;
 
 	for (part = 1; part <= MAX_SEARCH_PARTITIONS; part++) {
 		if (part_get_info(desc, part, &info))
@@ -1658,40 +1610,26 @@ static void freebsd_scan_desc(struct blk_desc *desc, const char *label,
 			continue;
 		if (fs_set_blk_dev_with_part(desc, part))
 			continue;
-		if (fs_exists(FREEBSD_ENTRY_PATH)) {
-			int boot_part;
-
-			if (!freebsd_read_entry(desc, part, &entry)) {
-				boot_part = entry.part ? entry.part : part;
-				if (fs_set_blk_dev_with_part(desc, boot_part) ||
-				    !fs_exists(entry.path)) {
-					printf("Unavailable entry path %s on %s%d:%d; "
-					       "checking legacy EFI\n", entry.path,
-					       ifname, desc->devnum, boot_part);
-					goto legacy;
-				}
-				if (freebsd_add_entry(label, ifname, entry.name,
-						      desc->devnum, part, true,
-						      wanted, targets, targets_size,
-						      index, default_index))
-					return;
-				continue;
-			}
-			printf("Invalid %s on %s%d:%d; checking legacy EFI\n",
-			       FREEBSD_ENTRY_PATH, ifname, desc->devnum, part);
-		}
-legacy:
-		if (fs_set_blk_dev_with_part(desc, part) ||
-		    !fs_exists(FREEBSD_LOADER_PATH))
+		if (!fs_exists(FREEBSD_ENTRY_PATH)) {
+			printf("Missing %s on %s%d:%d\n", FREEBSD_ENTRY_PATH,
+			       ifname, desc->devnum, part);
 			continue;
-		freebsd_read_menu_name(desc, part, menu_name);
-		snprintf(legacy_name, sizeof(legacy_name), "%.19s [legacy EFI]",
-			 menu_name);
-		if (freebsd_add_entry(label, ifname, legacy_name, desc->devnum,
-				      part,
-				      false,
-				      wanted, targets, targets_size, index,
-				      default_index))
+		}
+		if (freebsd_read_entry(desc, part, &entry)) {
+			printf("Invalid %s on %s%d:%d\n", FREEBSD_ENTRY_PATH,
+			       ifname, desc->devnum, part);
+			continue;
+		}
+		boot_part = entry.part ? entry.part : part;
+		if (fs_set_blk_dev_with_part(desc, boot_part) ||
+		    !fs_exists(entry.path)) {
+			printf("Unavailable entry path %s on %s%d:%d\n",
+			       entry.path, ifname, desc->devnum, boot_part);
+			continue;
+		}
+		if (freebsd_add_entry(label, ifname, entry.name, desc->devnum,
+				      part, wanted, targets, targets_size,
+				      index, default_index))
 			return;
 	}
 }
@@ -1705,7 +1643,8 @@ static int freebsd_boot_entry(const char *ifname, const char *devpart)
 	int part;
 
 	part = blk_get_device_part_str(ifname, devpart, &desc, &info, 0);
-	if (part <= 0 || freebsd_read_entry(desc, part, &entry)) {
+	if (part <= 0 || !(info.bootable & PART_EFI_SYSTEM_PARTITION) ||
+	    freebsd_read_entry(desc, part, &entry)) {
 		printf("Boot entry on %s %s is no longer valid\n", ifname,
 		       devpart);
 		return CMD_RET_FAILURE;
@@ -1811,22 +1750,6 @@ static bool freebsd_request_mmc(bool sd)
 	return false;
 }
 
-static void boot_migrate_settings(void)
-{
-	int key;
-
-	for (key = 0; key < FREEBSD_REQUEST_KEYS; key++) {
-		const char *legacy = legacy_request_names[key];
-		const char *value;
-
-		if (!legacy || env_get(freebsd_request_names[key]))
-			continue;
-		value = env_get(legacy);
-		if (value && env_set(freebsd_request_names[key], value))
-			printf("Could not migrate U-Boot setting %s\n", legacy);
-	}
-}
-
 static int freebsd_build_menu(void)
 {
 	static const char *const runtime_defaults[] = {
@@ -1861,7 +1784,6 @@ static int freebsd_build_menu(void)
 	env_set("uboot_firmware_size", NULL);
 	env_set("uboot_firmware_storage", NULL);
 #endif
-	boot_migrate_settings();
 	freebsd_configure_watchdog();
 	freebsd_clear_menu();
 	mmc_initialize(NULL);

@@ -20,13 +20,12 @@ extern const char rk3588_os_dtb_start[], rk3588_os_dtb_end[];
 
 static int load_os_dtb(const char *ifname, const char *devpart)
 {
-	const char *paths[] = { env_get("dtb_esp_path") ?: "/dtb/os.dtb",
-				"/dtb/freebsd.dtb" };
+	const char *path = env_get("dtb_esp_path") ?: "/dtb/os.dtb";
 	ulong addr = env_get_hex("fdt_addr_r", 0);
 	size_t limit = SZ_1M;
 	void *fdt;
 	loff_t size, read;
-	int i, ret = CMD_RET_FAILURE;
+	int ret = CMD_RET_FAILURE;
 #ifdef RK3588_OS_DTB
 	const char *loader = env_get("freebsd_loader");
 #endif
@@ -34,20 +33,17 @@ static int load_os_dtb(const char *ifname, const char *devpart)
 	if (!addr)
 		return CMD_RET_FAILURE;
 	fdt = map_sysmem(addr, limit);
-	for (i = 0; i < ARRAY_SIZE(paths); i++) {
-		if (!paths[i] || fs_set_blk_dev(ifname, devpart, FS_TYPE_ANY) ||
-		    fs_size(paths[i], &size) || size < (loff_t)sizeof(struct fdt_header) ||
-		    size > limit - SZ_4K ||
-		    fs_set_blk_dev(ifname, devpart, FS_TYPE_ANY) ||
-		    fs_read(paths[i], addr, 0, size, &read) || read != size)
-			continue;
-		if (!fdt_check_full(fdt, size)) {
-			printf("Using OS DTB from ESP: %s\n", paths[i]);
-			ret = CMD_RET_SUCCESS;
-			goto out;
-		}
-		printf("Ignoring invalid OS DTB: %s\n", paths[i]);
+	if (!fs_set_blk_dev(ifname, devpart, FS_TYPE_ANY) &&
+	    !fs_size(path, &size) && size >= (loff_t)sizeof(struct fdt_header) &&
+	    size <= limit - SZ_4K &&
+	    !fs_set_blk_dev(ifname, devpart, FS_TYPE_ANY) &&
+	    !fs_read(path, addr, 0, size, &read) && read == size &&
+	    !fdt_check_full(fdt, size)) {
+		printf("Using OS DTB from ESP: %s\n", path);
+		ret = CMD_RET_SUCCESS;
+		goto out;
 	}
+	printf("Missing or invalid OS DTB on %s %s: %s\n", ifname, devpart, path);
 
 #ifdef RK3588_OS_DTB
 	size = (uintptr_t)rk3588_os_dtb_end - (uintptr_t)rk3588_os_dtb_start;
