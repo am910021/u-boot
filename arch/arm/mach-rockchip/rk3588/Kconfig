@@ -48,9 +48,9 @@ config RK3588_FREEBSD_SPI_COMPAT
 	string "Board-specific SPI firmware compatibility identity"
 	depends on RK3588_FREEBSD_SPI_UPDATE
 	help
-	  Identify the board, SPI layout, and flash capacity. Firmware updates
-	  are accepted only when this identity exactly matches the running
-	  U-Boot. Example: G98-V2-LAYOUT3:SPI:16M.
+	  Identify the board, layout and capacity, e.g. G98-V2-LAYOUT3:SPI:16M.
+	  Only SPI NOR can expand from 16 to 32 MiB on the same board.
+	  MMC capacity changes and all downgrades are rejected.
 
 config RK3588_FREEBSD_SPI_LAYOUT_MIB
 	int "SPI firmware capacity in MiB"

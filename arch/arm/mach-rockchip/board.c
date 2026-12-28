@@ -257,6 +257,17 @@ int board_late_init(void)
 	else
 		env_set("rk_boot_storage", NULL);
 
+#if IS_ENABLED(CONFIG_RK3588_FREEBSD_SPI_UPDATE) && \
+	CONFIG_RK3588_FREEBSD_SPI_LAYOUT_MIB == 32
+	/* bootcmd runs show_logo before the menu can refresh saved scripts. */
+	if (storage == ROCKCHIP_BOOT_STORAGE_SPI_NOR) {
+		char *const names[] = { "show_logo" };
+		const char *logo = env_get("show_logo");
+
+		if (logo && strstr(logo, "sf read ${loadaddr} 0xc00000 0x400000"))
+			env_set_default_vars(ARRAY_SIZE(names), names, 0);
+	}
+#endif
 	return rk_board_late_init();
 }
 

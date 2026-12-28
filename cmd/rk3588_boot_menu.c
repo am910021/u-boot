@@ -49,7 +49,9 @@ static int freebsd_remove_path(struct blk_desc *desc, int part,
 #define RK3588_ENV_START		SZ_512K
 #define RK3588_ENV_END			(SZ_1M + SZ_512K)
 #define RK3588_FW_TARGET_OFFSET		RK3588_ENV_END
-#define RK3588_FW_UPDATE_SIZE		(CONFIG_RK3588_FREEBSD_SPI_LAYOUT_MIB * SZ_1M - SZ_512K)
+#define RK3588_FW_MIB			CONFIG_RK3588_FREEBSD_SPI_LAYOUT_MIB
+#define RK3588_FW_UPDATE_SIZE		(RK3588_FW_MIB * SZ_1M - SZ_512K)
+#define RK3588_FW_32M_UPDATE_SIZE	(32 * SZ_1M - SZ_512K)
 
 #if CONFIG_ENV_OFFSET != 0x80000 || CONFIG_ENV_OFFSET_REDUND != 0x100000 || \
     CONFIG_ENV_SIZE != 0x10000 || CONFIG_SYS_SPI_U_BOOT_OFFS != 0x200000 || \
@@ -125,24 +127,16 @@ static int freebsd_find_image_marker(const void *image, size_t image_size,
 	return 0;
 }
 
-static int freebsd_check_spi_capacity(u32 layout_mib, size_t image_size)
+static u32 freebsd_spi_size(void)
 {
 	struct udevice *dev;
 	struct spi_flash *flash;
-	u32 expected = layout_mib * SZ_1M;
-	int ret;
 
-	ret = spi_flash_probe_bus_cs(CONFIG_SF_DEFAULT_BUS,
-				     CONFIG_SF_DEFAULT_CS, &dev);
-	if (ret)
-		return ret;
+	if (spi_flash_probe_bus_cs(CONFIG_SF_DEFAULT_BUS,
+				   CONFIG_SF_DEFAULT_CS, &dev))
+		return 0;
 	flash = dev_get_uclass_priv(dev);
-	if (!flash)
-		return -ENODEV;
-	printf("SPI flash capacity: %u MiB; firmware layout: %u MiB\n",
-	       flash->size / SZ_1M, layout_mib);
-	return flash->size >= expected && image_size <= flash->size ? 0 :
-		-EINVAL;
+	return flash ? flash->size : 0;
 }
 
 static const char *freebsd_firmware_storage(void)
@@ -156,8 +150,30 @@ static const char *freebsd_firmware_storage(void)
 	return NULL;
 }
 
+static bool freebsd_spi_expansion(ulong size)
+{
+	const char *storage = freebsd_firmware_storage();
+
+	return RK3588_FW_MIB == 16 && size == RK3588_FW_32M_UPDATE_SIZE &&
+		storage && !strcmp(storage, "SPI");
+}
+
+static bool freebsd_compat_matches(const char *marker, bool expand)
+{
+	static const char suffix[] = "-LAYOUT3:SPI:16M";
+	size_t n = sizeof(freebsd_spi_compat_marker) - 1;
+	size_t len = sizeof(suffix) - 1;
+
+	if (!expand)
+		return !strcmp(marker, freebsd_spi_compat_marker);
+	/* The two Layout 3 identities may differ only in their final 16M/32M. */
+	return n > len && !strcmp(freebsd_spi_compat_marker + n - len, suffix) &&
+		!strncmp(marker, freebsd_spi_compat_marker, n - 3) &&
+		!strcmp(marker + n - 3, "32M");
+}
+
 static int freebsd_check_firmware_target(const void *image, size_t image_size,
-					 const char *storage)
+					 const char *storage, u32 layout_mib)
 {
 	const char *compat = CONFIG_RK3588_FREEBSD_SPI_COMPAT;
 	const char *board_end = strstr(compat, ":SPI:");
@@ -181,7 +197,7 @@ static int freebsd_check_firmware_target(const void *image, size_t image_size,
 	board_len = board_end - compat;
 	if (snprintf(expected, sizeof(expected), "%s%.*s:%s:%uM",
 		     FREEBSD_FW_TARGET_PREFIX, (int)board_len, compat, storage,
-		     CONFIG_RK3588_FREEBSD_SPI_LAYOUT_MIB) >=
+		     layout_mib) >=
 	    sizeof(expected))
 		return -E2BIG;
 	return strcmp(marker, expected) ? -EINVAL : 0;
@@ -195,7 +211,8 @@ static bool freebsd_boot_header_valid(const u8 *header, const u8 *fit)
 		!memcmp(fit, fit_magic, sizeof(fit_magic));
 }
 
-static int freebsd_mmc_firmware_target(int devnum, struct blk_desc **desc)
+static int freebsd_mmc_firmware_target(int devnum, struct blk_desc **desc,
+				       u32 layout_mib)
 {
 	struct disk_partition info;
 	struct blk_desc *disk;
@@ -203,14 +220,14 @@ static int freebsd_mmc_firmware_target(int devnum, struct blk_desc **desc)
 	disk = blk_get_devnum_by_uclass_id(UCLASS_MMC, devnum);
 	if (!disk || disk->blksz != 512 || part_get_info(disk, 1, &info) ||
 	    strcmp(info.name, "rk3588_firmware") || info.start > 64 ||
-	    info.start + info.size <
-		CONFIG_RK3588_FREEBSD_SPI_LAYOUT_MIB * SZ_1M / 512)
+	    info.start + info.size < layout_mib * SZ_1M / 512)
 		return -EINVAL;
 	*desc = disk;
 	return 0;
 }
 
-static bool freebsd_target_bootable(bool spi, int devnum, bool disabled)
+static bool freebsd_bootable_at(bool spi, int devnum, bool disabled,
+				u32 layout_mib)
 {
 	struct udevice *dev;
 	struct spi_flash *flash;
@@ -224,15 +241,14 @@ static bool freebsd_target_bootable(bool spi, int devnum, bool disabled)
 					   CONFIG_SF_DEFAULT_CS, &dev))
 			return false;
 		flash = dev_get_uclass_priv(dev);
-		if (!flash || flash->size <
-		    CONFIG_RK3588_FREEBSD_SPI_LAYOUT_MIB * SZ_1M ||
+		if (!flash || flash->size < layout_mib * SZ_1M ||
 		    spi_flash_read(flash, FREEBSD_BOOT_HEADER_OFFSET, 512,
 				   header) ||
 		    spi_flash_read(flash, fit_offset, 512, fit) ||
 		    spi_flash_read(flash, marker_offset, 512, marker))
 			return false;
 	} else {
-		if (freebsd_mmc_firmware_target(devnum, &disk) ||
+		if (freebsd_mmc_firmware_target(devnum, &disk, layout_mib) ||
 		    blk_dread(disk, FREEBSD_BOOT_HEADER_OFFSET / 512, 1,
 			      header) != 1 ||
 		    blk_dread(disk, fit_offset / 512, 1, fit) != 1 ||
@@ -243,7 +259,12 @@ static bool freebsd_target_bootable(bool spi, int devnum, bool disabled)
 		!memcmp(header, "RKNS", 4)) &&
 		!memcmp(fit, "\xd0\x0d\xfe\xed", 4) &&
 		!freebsd_check_firmware_target(marker, sizeof(marker),
-					       spi ? "SPI" : "MMC");
+					       spi ? "SPI" : "MMC", layout_mib);
+}
+
+static bool freebsd_target_bootable(bool spi, int devnum, bool disabled)
+{
+	return freebsd_bootable_at(spi, devnum, disabled, RK3588_FW_MIB);
 }
 
 static bool freebsd_other_bootable(bool target_spi, int target_mmc)
@@ -253,10 +274,14 @@ static bool freebsd_other_bootable(bool target_spi, int target_mmc)
 	if (!target_spi && freebsd_target_bootable(true, 0, false))
 		return true;
 	for (devnum = 0; devnum < 4; devnum++) {
-		if ((!target_spi && devnum == target_mmc) ||
-		    !freebsd_target_bootable(false, devnum, false))
+		if (!target_spi && devnum == target_mmc)
 			continue;
-		return true;
+		if (freebsd_target_bootable(false, devnum, false))
+			return true;
+		/* A smaller MMC fallback is independent of a migrated SPI. */
+		if (target_spi && RK3588_FW_MIB == 32 &&
+		    freebsd_bootable_at(false, devnum, false, 16))
+			return true;
 	}
 	return false;
 }
@@ -290,7 +315,7 @@ static int freebsd_update_mmc(struct freebsd_spi_update *update, void *verify)
 		puts("MMC update rejected: cannot identify the SPL boot device\n");
 		return -EINVAL;
 	}
-	if (freebsd_mmc_firmware_target(devnum, &target)) {
+	if (freebsd_mmc_firmware_target(devnum, &target, RK3588_FW_MIB)) {
 		puts("MMC update rejected: invalid rk3588_firmware partition\n");
 		return -EINVAL;
 	}
@@ -675,7 +700,9 @@ static int freebsd_read_spi_request(struct blk_desc *desc, int part,
 			if (have_size)
 				return -EINVAL;
 			value = simple_strtoul(equal, &end, 10);
-			if (!*equal || *end || value != RK3588_FW_UPDATE_SIZE)
+			if (!*equal || *end ||
+			    (value != RK3588_FW_UPDATE_SIZE &&
+			     !freebsd_spi_expansion(value)))
 				return -EINVAL;
 			update->image_size = value;
 			have_size = true;
@@ -769,6 +796,9 @@ static int freebsd_apply_spi_update(bool usb_ready, bool nvme_ready,
 	void *verify = NULL;
 	u8 digest[SHA256_SUM_LEN];
 	u8 env_digest[SHA256_SUM_LEN];
+	size_t body_end;
+	u32 capacity, layout_mib;
+	bool expand;
 	ulong image_addr;
 	ulong verify_addr;
 	bool found;
@@ -784,14 +814,16 @@ static int freebsd_apply_spi_update(bool usb_ready, bool nvme_ready,
 	if (!found)
 		return 0;
 	storage = freebsd_firmware_storage();
+	expand = freebsd_spi_expansion(update.image_size);
+	layout_mib = expand ? 32 : RK3588_FW_MIB;
 
 	ret = freebsd_find_image_marker(update.image, update.image_size,
 					freebsd_spi_compat_marker,
 					sizeof(FREEBSD_SPI_COMPAT_PREFIX) - 1,
 					sizeof(freebsd_spi_compat_marker),
 					&candidate_compat);
-	if (ret || strcmp(candidate_compat, freebsd_spi_compat_marker) ||
-	    update.image_size != RK3588_FW_UPDATE_SIZE) {
+	if (ret || !freebsd_compat_matches(candidate_compat, expand) ||
+	    update.image_size != layout_mib * SZ_1M - SZ_512K) {
 		if (ret)
 			printf("SPI update rejected: invalid compatibility marker (%d)\n",
 			       ret);
@@ -801,7 +833,7 @@ static int freebsd_apply_spi_update(bool usb_ready, bool nvme_ready,
 		goto out;
 	}
 	if (freebsd_check_firmware_target(update.image, update.image_size,
-					 storage)) {
+					 storage, layout_mib)) {
 		printf("Firmware update rejected: image target does not match boot storage\n");
 		goto out;
 	}
@@ -855,11 +887,11 @@ static int freebsd_apply_spi_update(bool usb_ready, bool nvme_ready,
 		ret = -EIO;
 		goto out_verify;
 	}
-	ret = freebsd_check_spi_capacity(CONFIG_RK3588_FREEBSD_SPI_LAYOUT_MIB,
-					 update.image_size);
-	if (ret) {
-		printf("SPI update rejected: flash capacity mismatch (%d)\n", ret);
-		ret = 0;
+	capacity = freebsd_spi_size();
+	printf("SPI flash capacity: %u MiB; firmware layout: %u MiB\n",
+	       capacity / SZ_1M, layout_mib);
+	if (capacity < layout_mib * SZ_1M) {
+		puts("SPI update rejected: flash capacity mismatch\n");
 		goto out_verify;
 	}
 	if (run_commandf("sf read %lx %x %x", verify_addr,
@@ -880,11 +912,28 @@ static int freebsd_apply_spi_update(bool usb_ready, bool nvme_ready,
 	}
 
 	image_addr = map_to_sysmem(update.image);
+	body_end = update.image_size;
 	printf("Updating SPI firmware; do not remove power\n");
+	if (expand) {
+		/* Verify the high addresses before touching the bootable half. */
+		const u32 offset = 16 * SZ_1M;
+		const size_t length = update.image_size - offset;
+
+		if (run_commandf("sf update %lx %x %zx", image_addr + offset,
+				 offset, length) ||
+		    run_commandf("sf read %lx %x %zx", verify_addr,
+				 offset, length) ||
+		    memcmp(verify, (u8 *)update.image + offset, length)) {
+			puts("SPI extension verification failed\n");
+			goto update_failed;
+		}
+		puts("SPI 16 -> 32 MiB extension verified\n");
+		body_end = offset;
+	}
 	if (run_commandf("sf update %lx %x %zx",
 			 image_addr + RK3588_ENV_END,
 			 RK3588_ENV_END,
-			 update.image_size - RK3588_ENV_END) ||
+			 body_end - RK3588_ENV_END) ||
 	    run_commandf("sf update %lx 0 %x", image_addr,
 			 RK3588_ENV_START))
 		goto update_failed;
@@ -978,7 +1027,7 @@ static int freebsd_disable_boot_target(bool spi, int devnum)
 				   readback))
 			goto out;
 	} else {
-		if (freebsd_mmc_firmware_target(devnum, &disk))
+		if (freebsd_mmc_firmware_target(devnum, &disk, RK3588_FW_MIB))
 			goto out;
 		if (blk_dread(disk, FREEBSD_BOOT_HEADER_OFFSET / 512, 1,
 			      buffer) != 1)
@@ -1041,7 +1090,7 @@ static int freebsd_enable_boot_target(bool spi, int devnum)
 				   length, buffer))
 			goto out;
 	} else {
-		if (freebsd_mmc_firmware_target(devnum, &disk) ||
+		if (freebsd_mmc_firmware_target(devnum, &disk, RK3588_FW_MIB) ||
 		    blk_dread(disk, FREEBSD_BOOT_HEADER_OFFSET / 512, 1,
 			      buffer) != 1)
 			goto out;
@@ -1564,6 +1613,10 @@ static int freebsd_build_menu(void)
 	snprintf(firmware_size, sizeof(firmware_size), "%u", RK3588_FW_UPDATE_SIZE);
 	env_set("uboot_firmware_size", firmware_size);
 	env_set("uboot_firmware_storage", freebsd_firmware_storage());
+	/* Old 16 MiB firmware cannot consume a 32 MiB request. */
+	env_set("uboot_spi_expand",
+		freebsd_spi_expansion(RK3588_FW_32M_UPDATE_SIZE) &&
+		freebsd_spi_size() >= 32 * SZ_1M ? "1" : "0");
 #else
 	env_set("uboot_firmware_compat", NULL);
 	env_set("uboot_firmware_size", NULL);

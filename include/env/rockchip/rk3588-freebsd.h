@@ -88,6 +88,8 @@
 					"\"${uboot_firmware_size}\"; " \
 				"fdt set /chosen freebsd,uboot-firmware-storage " \
 					"\"${uboot_firmware_storage}\"; " \
+				"fdt set /chosen freebsd,uboot-spi-expand " \
+					"\"${uboot_spi_expand}\"; " \
 			"fi; " \
 			"if load ${freebsd_iface} ${freebsd_devpart} " \
 					"${kernel_addr_r} ${freebsd_loader}; then " \
